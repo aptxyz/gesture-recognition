@@ -1,0 +1,48 @@
+body > * {
+    width: 100vw;
+    height: 100vh;
+    object-fit: contain;
+    position: absolute;
+}
+
+body > main {
+    z-index: 0;
+    display: flex;
+    flex-flow: column nowrap;
+}
+
+main > nav {
+    flex-shrink: 0;
+    display: flex;
+    flex-flow: row wrap;
+    justify-content: center;
+    align-items: center;
+    align-content: space-around;
+}
+main > nav > a {
+    margin: 5px;
+    padding: 5px;
+    border: 1px solid black;
+    background: rgba(200, 200, 255, 0.5);
+}
+main > nav > a:hover {background: rgba(255, 200, 200, 0.5);}
+main > nav > a:active {background: rgba(200, 255, 200, 0.5);}
+
+main > section {
+    display: flex;
+    flex-grow: 1;
+    overflow-y: auto;
+    flex-flow: row wrap;
+    justify-content: center;
+    align-items: center;
+}
+main > section > img {
+    border: 10px solid transparent;
+    margin: 10px;
+    padding: 0;
+    width: 100px;
+    height: 100px;
+}
+main > section > img:hover {
+    border-color: rgba(255, 200, 200, 0.5);
+}

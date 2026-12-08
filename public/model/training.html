@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="UTF-8">
+    <!-- <meta http-equiv="Content-Security-Policy" content="
+      default-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://storage.googleapis.com https://tfhub.dev;
+      img-src 'self' data:;
+      script-src 'self' 'unsafe-eval' https://cdn.jsdelivr.net;
+    "> -->
+    <link href="../dist/css/reset.css" rel="stylesheet">
+    <link href="../dist/css/style.css" rel="stylesheet">
+
+    <title>TensorFlow</title>
+  </head>
+  <body>
+
+    <!-- hack for exports is not defined -->
+    <script>var exports = {};</script>
+
+    <script src="training.js"></script>
+
+  </body>
+</html>

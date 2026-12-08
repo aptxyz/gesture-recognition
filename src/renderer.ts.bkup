@@ -1,0 +1,1213 @@
+import Phaser, {Scene, Game, WEBGL} from 'phaser'
+import * as Holistic from '@mediapipe/holistic'
+import * as tf from '@tensorflow/tfjs'
+import '@tensorflow/tfjs-backend-webgpu';
+import  * as Vision from '@mediapipe/tasks-vision'
+
+import './index.css';
+import './reset.css';
+import inputs from './inputs'
+import gestureJSON from './data.json'
+
+const keys = `\`1234567890qwertyuiop[]asdfghjkl;'\\zxcvbnm,./`;
+const style = {
+    fontFamily: 'Courier',
+    fill: 'white',
+    fontSize: 20,
+    fontWeight: 'bold',
+    stroke: 'black',
+    strokeThickness: 2,
+}
+
+let stream: MediaStream;
+let video: HTMLVideoElement;
+let app: Phaser.Game;
+let holistic: Holistic.Holistic
+let results: Holistic.Results;
+let evaluateModel: tf.LayersModel;
+
+
+type Gesture = 'zoom' |
+               'aim' | 'shoot' | 'point' | 'tap' |
+               'aim2' | 'shoot2' | 'point2' | 'tap2' |
+               'point5' |
+
+               'palm' | 'palmIn' | 'left' | 'right' | 'up' | 'down' |
+
+               'swipe' |
+
+               'fist' | 'fistIn' |
+
+               'grab' |
+
+               'preSnap' | 'snap' |
+
+               'thumb' | 'victory' | 'okay' | 'four' | 'oath' | 'heart' |
+
+               'other'
+
+type Mode = 'examine' | 'train' | 'evaluate' | 'collect'   
+
+type Config = {
+    gestures: Gesture[]
+    fulllist: Gesture[]
+    whitelist: Gesture[]
+    blacklist: Gesture[]
+    other: boolean
+    mode: Mode
+    width: number;
+    height: number;
+    quickInit: boolean
+    trainLoop: number
+    batchSize: number
+    activation: 'relu'
+    epochs: number
+    shape: number[]
+    units: number[]
+    validationSplit: number
+    optimizer: string
+    loss: string
+    finalActivation: 'softmax' | 'sigmoid'
+}
+
+const config: Config = {
+    get gestures() {
+      
+        const {fulllist, whitelist, blacklist, other} = config;
+        
+        let list = [...fulllist];
+  
+        if (other) list.push('other');
+  
+        if (whitelist && whitelist.length) list = list.filter(g => whitelist.includes(g));
+        if (blacklist && blacklist.length) list = list.filter(g => !blacklist.includes(g));
+  
+        return list;
+  
+      },
+    fulllist: [
+        
+        'zoom',
+        'shoot', 'point', // 'tap',
+        'shoot2', 'point2', // 'tap2',
+        'point5',
+        
+        'left', 'right', 'up', 'down',
+  
+        'palm',
+        // 'palmIn', 'swipe',
+  
+        'fist',
+        // 'fistIn',
+        
+        'grab',
+  
+        'preSnap', 'snap', 
+  
+        'thumb', 'victory', 'okay', 'four', 'oath', 'heart', 
+  
+      ],
+    whitelist: [
+
+      'thumb',
+
+    ],
+    blacklist: [
+    
+    // 'aim', 'shoot', 'point', 'tap',
+    // 'tap',
+    // 'aim2', 'shoot2', 'tap2',
+    // 'point5',
+
+    // 'palm', 'in', 'left', 'right', 'up', 'down',
+    // 'palmIn',
+
+    // 'fist', 'hold', 'fistIn',
+    
+    // 'grab', 'hover', 'hoverUp', 
+
+    // 'preSnap', 'snap', 
+
+    // 'thumb', 'victory', 'okay', 'four', 'oath', 'heart', 'zoom', 
+
+    ],
+    other: false,
+    mode: 'collect',
+    width: 1280,
+    height: 720,
+    quickInit: true,
+    trainLoop: 1,
+    batchSize: 3000,
+    activation: 'relu',
+    epochs: 10,
+    shape: [1, 2 + 21*3 + 5 * 16],
+    units: [145, 100, 50, 25],
+    validationSplit: 0.1,
+    optimizer: 'adam',
+
+    get loss() {
+        const {gestures} = config;
+        if (gestures.length == 2) return 'binaryCrossentropy'
+        return 'categoricalCrossentropy'
+      },
+  
+      finalActivation: 'sigmoid', // each 0 to 1
+      // finalActivation: 'softmax', // sum to 1
+
+}
+
+const gestures: {
+    [key in Gesture]?: Array<{
+        handedness: 'left' | 'right'
+        landmarks: [number, number, number][]
+    }>
+} = gestureJSON;
+
+const countData = function() {
+
+    const {batchSize, mode} = config;
+
+    let count = 0;
+    config.gestures.forEach(name => {
+        const gesture = gestures[name];
+        let length = gesture.length;
+        if (mode == 'train' && batchSize && batchSize < length) length = batchSize;
+        count += length;
+    })
+      
+    return count;
+
+}
+
+const i = performance.now();
+let dt = 0;
+
+const landmarksToFeatures = (handedness:'left'|'right', landmarks:[number, number, number][]|{x: number, y: number, z: number}[]) => {
+
+    landmarks = landmarks.map(p => {
+
+        if (Array.isArray(p)) return p;
+        return [1-p.x, p.y, p.z];
+
+    }) as [number, number, number][]
+
+    const xs = landmarks.map(p => p[0])
+    const ys = landmarks.map(p => p[1])
+    const zs = landmarks.map(p => p[2])
+    
+    const xMax = Math.max(...xs);
+    const xMin = Math.min(...xs);
+    const yMax = Math.max(...ys);
+    const yMin = Math.min(...ys);
+    const zMax = Math.max(...zs);
+    const zMin = Math.min(...zs);
+    
+  // normalize
+  landmarks = landmarks.map(p => {
+
+    let [x,y,z] = p;
+    x = (x - xMin) / (xMax - xMin);
+    y = (y - yMin) / (yMax - yMin);
+    z = (z - zMin) / (zMax - zMin);
+    return [x,y,z]
+
+  }) as [number, number, number][]
+
+  const hand = handedness == 'left' ? [1, 0] : [0, 1];
+  const handSize = 1.7320508075688772
+  // handsize  = dx dy dz each normalize to 1 = sqrt(dx^2+dy^2+dz^2) = sqrt(1+1+1)
+
+  let fingers = [1,5,9,13,17].map(n => {
+      
+    let finger = (landmarks as [number, number, number][]).slice(n,n+4);
+    let joints = finger;
+    let j1 = joints[0];     // base
+    let j2 = joints[1];
+    let j3 = joints[2];
+    let j4 = joints[3];     // tip
+
+    const xs = joints.map(p => p[0])
+    const ys = joints.map(p => p[1])
+    const zs = joints.map(p => p[2])
+    
+    const xMax = Math.max(...xs);
+    const xMin = Math.min(...xs);
+    const yMax = Math.max(...ys);
+    const yMin = Math.min(...ys);
+    const zMax = Math.max(...zs);
+    const zMin = Math.min(...zs);
+
+    const fingerSize = Math.sqrt((xMax - xMin) ** 2 + (yMax - yMin) ** 2 + (zMax - zMin) ** 2);
+    let fingerSize_handSize_ratio = fingerSize / handSize;
+
+    let Angle = Phaser.Math.Angle.Between;
+    
+    let xy12 = Angle(j1[0], j1[1], j2[0], j2[1])
+    let yz12 = Angle(j1[1], j1[2], j2[1], j2[2])
+    let xy23 = Angle(j2[0], j2[1], j3[0], j3[1])
+    let yz23 = Angle(j2[1], j2[2], j3[1], j3[2])
+    let xy34 = Angle(j3[0], j3[1], j4[0], j4[1])
+    let yz34 = Angle(j3[1], j3[2], j4[1], j4[2])
+
+    let xy_12_23_change = (xy23 - xy12); if (Math.abs(xy_12_23_change) > Math.PI) xy_12_23_change -= Math.sign(xy_12_23_change) * Math.PI * 2 
+    let xy_23_34_change = (xy34 - xy23); if (Math.abs(xy_23_34_change) > Math.PI) xy_23_34_change -= Math.sign(xy_23_34_change) * Math.PI * 2
+    let yz_12_23_change = (yz23 - yz12); if (Math.abs(yz_12_23_change) > Math.PI) yz_12_23_change -= Math.sign(yz_12_23_change) * Math.PI * 2
+    let yz_23_34_change = (yz34 - yz23); if (Math.abs(yz_23_34_change) > Math.PI) yz_23_34_change -= Math.sign(yz_23_34_change) * Math.PI * 2
+
+    let xyNetChange = Math.abs(xy_23_34_change + xy_12_23_change)
+    let yzNetChange = Math.abs(yz_23_34_change + yz_12_23_change)
+
+    let xyCurveness = curveness(xyNetChange)
+    let yzCurveness = curveness(yzNetChange)
+
+    // normalize net change
+    xyNetChange /= Math.PI * 2;
+    yzNetChange /= Math.PI * 2;
+
+    return [
+      xy12,
+      xy23,
+      xy34,
+      xy_12_23_change,
+      xy_23_34_change,
+      xyNetChange,
+      yz12,
+      yz23,
+      yz34,
+      yz_12_23_change,
+      yz_23_34_change,
+      yzNetChange,
+      xyCurveness,
+      yzCurveness,
+      fingerSize,
+      fingerSize_handSize_ratio
+    ]
+
+})
+
+  const feature = [hand, landmarks, fingers].flat(Infinity) as number[];
+  // hand - 2 - left / right
+  // landmarks - 21 * 3
+  // fingers - 5 * 16
+  // total - 145
+
+  return feature;
+
+}
+const curveness = (netAngleChange: number) => {
+
+      // normalized net angle change to curveness between 0 to 1
+
+      // each angleChange <= PI, angleNetChange <= 2PI
+
+      // 0.5 half curve: ~45 degree
+      // 1.0 full curve: ~160 degree
+
+      //       angle <  45, ease to 0.5       :    curveness = (0.5 / π/4) * angle
+      //  45 < angle < 160, linear 0.5 to 1   :    curveness = 0.305 + 0.249(angle)
+      // 160 < angle                          :    curveness = 1;
+
+      const quarterPI = Math.PI / 4;
+
+      netAngleChange = Math.abs(netAngleChange);
+            
+      if (netAngleChange < quarterPI) return 0.915 * netAngleChange ** 2.5
+      
+      let curveness = 0.305 + 0.249 * netAngleChange;
+      if (curveness > 1) curveness = 1;
+    
+      return curveness;
+
+}
+
+const init = async function() {
+
+    await tf.ready();
+
+    const {width, height} = config;
+
+    stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          width,
+          height,
+          facingMode: "user"
+        }
+    })
+
+    video = document.createElement('video');
+    video.srcObject = stream;
+    video.onloadedmetadata = () => {
+        video.play();
+    }
+
+    app = new Game({
+        canvas: document.querySelector('canvas'),
+        type: WEBGL,
+        width: width,
+        height: height,
+        scene: [Scene1],
+        backgroundColor: 0x000000,
+    })
+
+    document.body.append(app.canvas);
+
+    // collect mode
+
+    inputs('enter', 'collect', () => electronAPI.save(gestures) )
+
+    // examine mode
+
+    const cWidth = 100;
+    const cHeight = 100;
+    const nav = document.createElement('nav');
+    const main = document.createElement('main');
+    const section = document.createElement('section');
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    canvas.width = cWidth;
+    canvas.height = cHeight;
+    canvas.style.width = cWidth+'px';
+    canvas.style.height = cHeight+'px';
+    canvas.style.position = 'default';
+    main.classList.add('examine');
+    main.style.visibility = 'hidden';
+
+    config.gestures.forEach(name => {
+        gestures[name] ??= [];
+    })
+
+    config.gestures.forEach((name: Gesture) => {
+  
+      const a = document.createElement('a');
+      a.innerText = `${name} (${gestures[name].length})`;
+  
+      // clear canvas > draw line > draw points > add images > add button
+      a.onclick = () => {
+  
+        section.innerHTML = '';
+  
+        const as = document.querySelectorAll('nav > a');
+
+        as.forEach(each => (each as HTMLAnchorElement).style.fontWeight = a == each ? 'bold' : 'normal')
+        
+        const data = gestures[name];
+  
+        let count = data.length;
+  
+        data.forEach((eachData, i) => {
+  
+          const {handedness, landmarks} = eachData;
+  
+          // clear
+          context.beginPath();
+          context.rect(0,0,cWidth, cHeight);
+          context.fillStyle = '#ffcccc';
+          context.fill();
+  
+          // pre processed points
+          let points = landmarks.map(p => {
+            return {
+              x: p[0],
+              y: p[1] * 9 / 16
+            }
+          })
+  
+          const xs = points.map(p => p.x)
+          const ys = points.map(p => p.y)
+          const xMax = Math.max(...xs);
+          const xMin = Math.min(...xs);
+          const yMax = Math.max(...ys);
+          const yMin = Math.min(...ys);
+          const dx = xMax - xMin;
+          const dy = yMax - yMin;
+    
+          points = points.map(p => {
+    
+            let {x,y} = p;
+            
+            if (dx > dy) {
+              x = (x - xMin) / dx
+              y = (y - yMin) / dx + (1-dy/dx)/2
+            } else {
+              x = (x - xMin) / dy + (1-dx/dy)/2
+              y = (y - yMin) / dy
+            }
+  
+            x = 5 + x * (cWidth-10)
+            y = 5 + y * (cHeight-10);
+  
+            return {x,y}
+    
+          });
+  
+          // draw lines
+          [
+            [0,1,2,3,4],
+            [0,17,18,19,20],
+            [0,5,6,7,8],
+            [9,10,11,12],
+            [13,14,15,16],
+            [5,9,13,17]
+          ].forEach((line,k,arr) => {
+  
+            context.beginPath();
+            
+            line.forEach((i,j) => {
+  
+              const {x,y} = points[i];
+              if (j === 0) {
+                context.moveTo(x,y)
+              } else {
+                context.lineTo(x,y)
+              }
+  
+            })
+  
+            context.lineWidth = k == 0 ? 5 : 2;
+            const gradient = context.createLinearGradient(0, 0, 100, 100);
+            gradient.addColorStop(0, '#ffffff');
+            gradient.addColorStop(1, '#000000');
+  
+            context.strokeStyle = (k+1 == arr.length) ? '#000000' : gradient;
+            context.stroke();
+  
+          })
+  
+          // draw points
+          points.forEach(p => {
+            const {x,y} = p;
+            context.beginPath();
+            context.arc(x, y, 2, 0, Math.PI * 2);
+            context.fillStyle = handedness == 'left' ? '#ff0000' : '#0000ff';
+            context.fill();
+          })
+  
+          context.textBaseline = 'top'
+          if (handedness == 'left') {
+            context.textAlign = 'left'
+            context.fillText('L', 5, 5)
+          } else if (handedness == 'right') {
+            context.textAlign = 'right'
+            context.fillText('R', cWidth-5, 5)
+          }
+          
+  
+          // add images
+          const image = new Image();
+          image.src = canvas.toDataURL();
+          image.onclick = () => {
+            count--
+            a.innerText = `${name} (${count})`;
+            image.parentNode.removeChild(image);
+            const i = data.indexOf(eachData);
+            data.splice(i, 1);
+          }
+          
+          section.appendChild(image);
+  
+        })
+  
+        const button = new Image();
+
+        context.fillStyle = '#ffcccc'
+        context.fillRect(0, 0, cWidth, cHeight);
+        context.textAlign = 'center';
+        context.textBaseline = 'middle';
+        context.fillStyle = '#000000'
+        context.font = '15px sans-serif'
+        context.fillText(`clear`, cWidth/2, cHeight/2 - 10)
+        context.fillText(name, cWidth/2, cHeight/2 + 10)
+        button.src = canvas.toDataURL();
+
+        button.onclick = async () => {
+          gestures[name] = [];
+          section.innerHTML = '';
+          a.innerText = name;
+        }
+        section.appendChild(button);
+  
+        section.scrollTo(0,0)
+  
+      }
+  
+      nav.appendChild(a);
+
+    })
+
+    const save = document.createElement('a');
+    save.innerText = 'save';
+    save.onclick = () => electronAPI.save(gestures);
+    nav.appendChild(save);
+  
+    main.appendChild(nav);
+    main.appendChild(section);
+    document.body.appendChild(main);
+
+    //
+
+    inputs('tab', '*', () => {
+      const currentMode = config.mode;
+        switch(currentMode) {
+          case 'collect':  switchMode('examine'); break;
+          case 'examine':  switchMode('train'); break;
+          case 'train':    switchMode('evaluate'); break;
+          case 'evaluate': switchMode('collect'); break;
+        }
+    })
+    inputs('f1', '*', () => switchMode('collect'))
+    inputs('f2', '*', () => switchMode('examine'))
+    inputs('f3', '*', () => switchMode('train'))
+    inputs('f4', '*', () => switchMode('evaluate'))
+    inputs('f5, ctrl+r, r', '*', () => electronAPI.reload())
+
+}
+
+let texture: Phaser.Textures.CanvasTexture;
+let image: Phaser.GameObjects.Image;
+let graphic: Phaser.GameObjects.Graphics;
+const info: Record<string, Phaser.GameObjects.Text> = {};
+
+let sending = false;
+
+type SwitchMode = {
+    (mode: Mode): Promise<void>;
+    train: () => void;
+    evaluate: () => void;
+}
+const switchMode = <SwitchMode>(async (mode: Mode) => {
+
+    config.mode = mode;
+    const modeString = mode[0].toUpperCase() + mode.slice(1);
+    document.title = `Gesture Recognition: ${modeString} Mode`;
+    info.modeStatus.text = `Gesture Recognition: ${modeString} mode`;
+    info.modeInfo.text = 'mode info';
+    inputs.scope = mode;
+
+    switch (mode) {
+        case 'collect':
+        case 'evaluate':
+            
+            if (!holistic) {
+
+              console.log('no holistic, starting to load')
+
+              let vision = await Vision.FilesetResolver.forVisionTasks(`vision`);
+
+              console.log(vision);
+
+              let handLandmarker = await Vision.HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                  modelAssetPath: `vision/hand_landmarker.task`,
+                  delegate: 'GPU'
+                },
+                runningMode: 'IMAGE',
+                numHands: 2
+              })
+
+              console.log(handLandmarker);
+
+
+              // holistic = new Holistic({locateFile: (file) => {
+              //   return `https://cdn.jsdelivr.net/npm/@mediapipe/holistic/${file}`;
+              // }});
+
+              holistic = new Holistic.Holistic({
+                locateFile: (file) => {
+                    // console.log(`loading holistic/${file}`)
+                    return `https://cdn.jsdelivr.net/npm/@mediapipe/holistic/${file}`;
+                }
+            });
+
+              // holistic = new Holistic.Holistic();
+
+              await holistic.initialize();
+
+              console.log('done initialized');
+
+              return;
+
+                holistic = new Holistic.Holistic({
+                    locateFile: (file) => {
+                        console.log(`loading holistic/${file}`)
+                        return `holistic/${file}`;
+                    }
+                });
+
+                holistic.onResults((r) => {
+                    sending = false;
+                    results = r;
+                    dt = performance.now() - i;
+                });
+
+                console.log('holistic initializing')
+
+                await holistic.initialize();
+
+                console.log('holistic initialized')
+
+            }
+
+    }
+
+    switch (mode) {
+        case 'train': switchMode.train(); break;
+        case 'evaluate': switchMode.evaluate(); break;
+    }
+
+    const examine = document.querySelector('.examine') as HTMLElement;
+
+    switch (mode) {
+        default: examine.style.visibility = 'hidden'; break;
+        case 'examine': examine.style.visibility = 'visible'; break;
+    }
+
+})
+switchMode.train = async () => {
+
+
+        // let {modeInfo, modeStatus, gestures, dataCount, config, app} = training;
+        const {batchSize, shape, other, activation, units, epochs, optimizer, loss, finalActivation, validationSplit, trainLoop} = config;
+
+        const count = countData();
+      
+        info.modeInfo.text = `[space] start training with ${count} of ${config.gestures.length} type gestures and save model.`
+      
+        const features = [] as Array<number[]>;
+        const labels = [] as Array<number[]>;
+
+        const names = config.gestures;
+
+        names.forEach((name, i) => {
+            
+          const label = Array(names.length).fill(0) as number[];
+            label[i] = 1;
+
+            const data = gestures[name];
+            tf.util.shuffle(data);
+
+            const max = data.length < batchSize ? data.length : batchSize;
+
+            for (let i = 0; i < max; i++) {
+            
+              const gesture = data[i];
+              const {handedness, landmarks} = gesture;
+
+              const feature = landmarksToFeatures(handedness, landmarks);
+
+                features.push(feature);
+                labels.push(label);
+
+              }
+
+
+        })
+      
+        if (other) {
+      
+          let average = Math.round(count / names.length);
+          if (average < 100) average = 100;
+          if (average > batchSize) average = batchSize;
+        
+          // generate false data for "other" category
+          for (let i = 0; i < average; i++) {
+            
+            const label = Array(names.length).fill(0) as number[];
+            label[label.length-1] = 1;
+
+            const feature = Array(shape[1]).fill(0).map(() => Math.random())
+
+            if (Math.random() > 0.5) {
+                feature[0] = 1
+                feature[1] = 0;
+            } else {
+                feature[0] = 0;
+                feature[1] = 1
+            }
+
+            features.push(feature);
+            labels.push(label);
+        
+          }
+      
+        }
+
+        tf.util.shuffleCombo(features, labels);
+      
+        const finalTensor = tf.tidy(() => {
+      
+          const featureTensor = tf.tensor2d(features)
+          const labelTensor = tf.tensor2d(labels);
+      
+          return {
+              features: featureTensor,
+              labels: labelTensor,
+          }
+      
+        })
+
+
+
+        
+      
+        // setting
+        const model = tf.sequential();
+        for (let i = 0; i < units.length; i++) {
+          const config = {} as {
+            units: number
+            activation: 'relu'
+            batchInputShape: number[]
+          }
+          config.units = units[i];
+          config.activation = activation;
+          if (i == 0) config.batchInputShape = shape
+          model.add(tf.layers.dense(config))
+        }
+      
+        model.add(tf.layers.dense({units: names.length, activation: finalActivation}));
+        
+        model.compile({
+          optimizer,
+          loss,
+        //   validationSplit,
+          metrics: ['accuracy'],
+        });
+        
+        inputs.unbind('*', 'train');
+        
+        const evaluate = async () => {
+
+            let i = Math.floor(Math.random() * features.length);
+            if (i == labels.length) i = i - 1;
+            const feature = features[i];
+            const label = labels[i];
+
+            const featureTensor = tf.tensor2d([feature])
+            
+            const predictedLabel = await model.predict(featureTensor) as tf.Tensor1D;
+
+            const [predicted] = predictedLabel.arraySync();
+
+            
+            console.log('label', label);
+            console.log('predicted', predicted);
+
+            // let predictedLabel = model.predict()
+            
+        }
+
+
+        inputs('e', 'train', () => {
+            evaluate();
+        })
+
+
+
+        // model.summary()
+      
+        let isTraining = false;
+
+        
+
+        // console.log({
+        //     feature: finalTensor.features,
+        //     label: finalTensor.labels,
+        //     featureData: finalTensor.features.arraySync(),
+        //     labelData: finalTensor.labels.arraySync(),
+        //     featureShape: finalTensor.features.shape,
+        //     labelShape: finalTensor.labels.shape,
+        // });
+        
+        
+        inputs('space', 'train', async () => {
+      
+          if (isTraining) return;
+          isTraining = true;
+
+          const {modeStatus} = info;
+      
+          modeStatus.text = '';
+      
+          for (let count = 0; count < trainLoop; count++) {
+      
+            modeStatus.text += `training ${count+1}/${trainLoop}: epoch 1/${epochs}`
+
+            const history = await model.fit(finalTensor.features, finalTensor.labels, {
+                epochs,
+                shuffle: true,
+                callbacks: {
+                  onEpochEnd: (epoch, logs) => {
+                    const {acc, loss} = logs;
+                    modeStatus.text = `training ${count+1}/${trainLoop}: epoch ${epoch+1}/${epochs}, acc=${acc.toPrecision(3)}, loss=${loss.toPrecision(3)}`
+                    if (acc > 0.98) tf.callbacks.earlyStopping();
+                  },
+                }     
+            })
+
+            
+
+            model.save('localstorage://gestureRecognition')
+
+            const acc = (history.history.acc as number[]).at(-1).toFixed(3).slice(-3);
+
+            const now = new Date();
+            const d = now.getFullYear().toString() + [now.getMonth()+1,now.getDate()].map(n=>n.toString().padStart(2,'0')).join('')
+            const t = [now.getHours(),now.getMinutes(),now.getSeconds()].map(n=>n.toString().padStart(2,'0')).join('')
+            
+            const binPath = `weights_${d}_${t}.bin`;
+            const jsonPath = `model_${d}_${t}_acc${acc}.json`
+        
+            const modelTopology = JSON.parse(localStorage.getItem('tensorflowjs_models/gestureRecognition/model_topology'))
+            const weight_data = localStorage.getItem('tensorflowjs_models/gestureRecognition/weight_data')
+            const weight_specs = JSON.parse(localStorage.getItem('tensorflowjs_models/gestureRecognition/weight_specs'))
+            const model_metadata = JSON.parse(localStorage.getItem('tensorflowjs_models/gestureRecognition/model_metadata'))
+            
+            const json = JSON.stringify({
+                modelTopology,
+                weightsManifest: [{
+                    paths: [binPath],
+                    weights: weight_specs
+                }],
+                labels: names,
+                ...model_metadata
+            }, null, 4)
+
+            const bin = atob(weight_data);
+
+            electronAPI.saveModel({bin, json, binPath, jsonPath});
+            
+            modeStatus.text += `, '${jsonPath}' & '${binPath}' saved @ model.  `;
+      
+          }
+      
+          isTraining = false;
+
+          
+      
+        })
+
+}
+
+switchMode.evaluate = async () => {
+
+    const {modeStatus} = info;
+
+    const models = await electronAPI.readDir('model')
+    const modelPath = models.findLast(p => p.match(/^model_.*\.json$/));
+
+    const matched = modelPath.match(/(\d?\d?\d?\d?)(\d\d)(\d\d)_(\d\d)(\d\d)\d\d_acc(\d\d)(\d)/)
+    const [,year,month,date,hour,minute,accP,accD] = matched;
+    const acc = `${accP}.${accD}%`
+
+    modeStatus.text = `model version: ${year}-${month}-${date} ${hour}:${minute}, accuracy: ${acc}`
+
+    const modelJSON = 'model/' + await electronAPI.loadModel();
+
+    evaluateModel = await tf.loadLayersModel(modelJSON)
+
+}
+
+type Update = {
+    (): Promise<void>;
+    draw: () => void;
+    collect: () => void;
+    examine: () => void;
+    evaluate: () => Promise<void>;
+}
+const update = <Update>(async () => {
+
+  const {width, mode} = config;
+
+    if (video.readyState >= 2) {
+
+      const ctx = texture.context;
+        
+        ctx.drawImage(video, -width, 0);
+        texture.refresh();
+
+    }
+
+    update.draw();
+
+    switch (mode) {
+        case 'collect': update.collect(); break;
+        case 'examine': update.examine(); break;
+        case 'evaluate': update.evaluate(); break;
+    }
+
+    results = null;
+
+
+})
+update.collect = () => {
+
+  const {modeInfo} = info;
+    
+    modeInfo.text = '';
+
+    const names = config.gestures as Gesture[];
+    
+    names.forEach((name, i) => {
+      const gesture = gestures[name];
+      const key = keys[i];
+      modeInfo.text += `[${key}] ${name}: ${gesture.length}`.padEnd(17, ' ')
+      let ending = i % 2 == 0 ? ` | ` : '\n';
+      if (i + 1 == names.length) ending = '\n'
+      modeInfo.text += ending;
+    })
+    modeInfo.text += '[enter] save gestures\n'
+    modeInfo.text += '[control + key] clear gestures'
+    
+    if (inputs.keys.control) {
+        names.forEach((name, i) => {
+          const key = keys[i];
+            if (inputs.keys[key]) gestures[name] = [];
+        })
+    }
+
+    if (!sending && video.readyState >= 2) {
+      sending = true;
+      holistic?.send({image: video});
+    }
+    
+    if (results) {
+
+        const {rightHandLandmarks, leftHandLandmarks} = results as Holistic.Results;
+
+        const names = config.gestures
+
+        names.forEach((name, i) => {
+
+            const key = keys[i];
+            if (!inputs.keys[key]) return;
+            if (inputs.keys.control) return;
+
+            const gesture = gestures[name];
+            
+            if (leftHandLandmarks) {
+                gesture.push({
+                    handedness: 'left',
+                    landmarks: leftHandLandmarks.map(p => [1-p.x, p.y, p.z])
+                })
+            }
+            if (rightHandLandmarks) {
+                gesture.push({
+                    handedness: 'right',
+                    landmarks: rightHandLandmarks.map(p => [1-p.x, p.y, p.z])
+                })
+            }
+
+        })
+
+        results = null;
+
+    }
+
+}
+update.examine = () => {
+
+    const as = document.querySelectorAll('.examine > nav > a') as NodeListOf<HTMLAnchorElement>;
+
+    as.forEach(a => {
+        const gestureName = (a.text.match(/^(?!save)\w+/) || '').toString() as Gesture;
+        if (!gestureName) return;
+        const i = gestures[gestureName].length;
+        a.text = `${gestureName} (${i})`
+    })
+
+}
+update.evaluate = async () => {
+
+    if (!holistic || !evaluateModel) return;
+
+    if (!sending && video.readyState >= 2) {
+        sending = true;
+        holistic.send({image: video});
+    }
+
+    const names = config.gestures;
+
+    let text = '';
+
+    names.forEach((name, i) => {
+
+        text += `${name.padStart(7, ' ')}: 0`.padEnd(15, ' ')
+        text += i % 2 ? '| ' : '\n'
+
+    })
+
+    info.modeInfo.text = text;
+
+    if (!results) return;
+
+    const {leftHandLandmarks, rightHandLandmarks} = results;
+
+    let leftData
+    let rightData;
+
+    if (leftHandLandmarks) {
+
+        const feature = landmarksToFeatures('left', leftHandLandmarks);
+        const tensor = tf.tensor2d([feature]);
+        const label = await evaluateModel.predict(tensor) as tf.Tensor1D
+
+        leftData = label.arraySync();
+        // leftData = feature;
+
+        tensor.dispose();
+        label.dispose();
+
+    }
+
+    if (rightHandLandmarks) {
+        
+        const feature = landmarksToFeatures('right', rightHandLandmarks);
+        const tensor = tf.tensor2d([feature]);
+        const label = await evaluateModel.predict(tensor) as tf.Tensor1D
+
+        rightData = label.arraySync();
+        // rightData = feature;
+
+        tensor.dispose();
+        label.dispose();
+
+    }
+    info.modeStatus.text = '';
+    if (inputs.keys.m) console.log({leftData, rightData})
+    if (leftData) info.modeStatus.text = 'left: ' + leftData.map(value=>Number(value).toFixed(1).slice(-3)).join(',')
+    if (leftData && rightData) info.modeStatus.text += '\n'
+    if (rightData) info.modeStatus.text +=  'right: ' + rightData.map(value=>Number(value).toFixed(1).slice(-3)).join(',')
+
+    // names.forEach((name, i) => {
+  
+    //     let line = `${name.padStart(7, ' ')}: `
+    //     if (!leftLabel && !rightLabel) {line += '0';}
+    //     if (leftLabel) {
+    //       line += leftLabel[i].toFixed(2)
+    //       if (rightLabel) line += ', ' + rightLabel[i].toFixed(2)
+    //     } else if (rightLabel) {
+    //       line += rightLabel[i].toFixed(2)
+    //     }
+
+    //     line = line.padEnd(20, ' ')
+    //     line += i % 2 ? '|     ' : '\n'
+
+    //     text += line;
+
+    //   })
+    
+
+    
+
+}
+update.draw = () => {
+
+    graphic.clear();
+
+    if (!results) return;
+
+    const {leftHandLandmarks, rightHandLandmarks, poseLandmarks, faceLandmarks} = results;
+    const {width, height} = config;
+    
+    graphic.fillStyle(0xffcccc);
+    rightHandLandmarks?.forEach(p => {
+            
+        let {x, y} = p;
+        x = 1-x;
+        x *= width;
+        y *= height;
+
+        graphic.fillCircle(x, y, 3)
+
+    })
+
+    graphic.fillStyle(0xff0000);
+    leftHandLandmarks?.forEach(p => {
+            
+        let {x, y} = p;
+        x = 1-x;
+        x *= width;
+        y *= height;
+
+        
+        graphic.fillCircle(x, y, 3)
+
+    })
+
+    graphic.fillStyle(0x00ff00);
+    faceLandmarks?.forEach(p => {
+        
+        let {x, y} = p;
+        x = 1-x;
+        x *= width;
+        y *= height;
+
+        
+        graphic.fillCircle(x, y, 2)
+
+    })
+
+    graphic.fillStyle(0x0000ff);
+    poseLandmarks?.forEach(p => {
+        
+        let {x, y} = p;
+        x = 1-x;
+        x *= width;
+        y *= height;
+
+        
+        graphic.fillCircle(x, y, 5)
+
+    })
+
+}
+
+
+class Scene1 extends Scene {
+
+    constructor() {
+        super({key: 'game', active: true});
+    }
+
+    async create() {
+
+        const {width, height, mode} = config;
+
+        texture = this.textures.createCanvas('video', width, height);
+        image = this.add.image(width/2, height/2, 'video');
+        
+        texture.context.scale(-1,1);
+
+        info.modeStatus = this.add.text(0, height, 'mode status', style).setOrigin(0, 1).setPadding(5);
+        info.modeInfo = this.add.text(0, height-50, 'mode info', style).setOrigin(0, 1).setPadding(5)
+        info.shortcut = this.add.text(width, 0, '', {...style, align: 'right'}).setOrigin(1, 0).setPadding(5)
+        info.shortcut.text = 
+        `[f1] collect mode\n` + 
+        `[f2] examine mode\n` +
+        `[f3] train mode\n` +
+        '[f4] evaluate mode\n' +
+        `[tab] cycle between modes\n` +
+        `[f5] reload app\n` + 
+        `[f10] toggle facemesh points diagram`;
+
+        info.fps = this.add.text(width, height, 'fps', style).setOrigin(1, 1).setPadding(5);
+
+        graphic = this.add.graphics()
+
+        switchMode(mode);
+
+    }
+
+    async update() {
+
+      let fps = this.game.loop.actualFps;
+
+      info.fps.setText(`fps: ${fps.toFixed(2)}`)
+      
+      update();
+
+    }
+
+}
+
+init();

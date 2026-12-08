@@ -1,0 +1,7 @@
+take an input of 21 keypoints (x,y,z) from @tensorflow-models/hand-pose-detection
+convert to features shape of [5x7]: 
+    - 5 fingers of thumb, index, middle, ring, pinky
+    - 7 features of finger to hand ratio, 3 xy angle between joints, 3 yz angle between joints
+Resulting a 11 labels
+    - 10 gestures: aim, shoot, pointer, palm, fist, grab, pinch, victory, okay, thumb
+    - lastly generate random false data for "other" gestures
